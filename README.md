@@ -44,6 +44,30 @@ response.map(({ configurationKey }) => configurationKey[0].key);
 const unsafeResponse = response.unsafeCoerce();
 ```
 
+choosing the message id and the response timeout of a single request(OCPP 1.6 JSON only):
+
+```typescript
+import { OCPPRequestTimedOutError } from '@plugoinc/ts-ocpp';
+
+const messageId = '6f1c2a3e-0000-4000-8000-000000000000';
+for (let attempt = 1; attempt <= 3; attempt++) {
+  const response = await centralSystem.sendRequest({
+    chargePointId: '123',
+    ocppVersion: 'v1.6-json',
+    action: 'RemoteStartTransaction',
+    payload: { idTag: 'TAG' },
+    // when omitted, a new UUID is generated
+    messageId,
+    // in milliseconds. When omitted, `websocketRequestTimeout` is used
+    requestTimeout: 10_000,
+  });
+  // after a timeout the id is no longer waited for, so the same id can be sent again
+  // (allowed by OCPP-J 1.6 errata, section 3.1)
+  if (response.isLeft() && response.extract() instanceof OCPPRequestTimedOutError) continue;
+  break;
+}
+```
+
 ### chargepoint
 
 defining a chargepoint that accepts OCPP requests:

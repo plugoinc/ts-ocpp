@@ -9,9 +9,22 @@ import { EitherAsync, Left, Right, Just, Nothing, MaybeAsync, Either } from 'pur
 import Debug from "debug";
 const debug = Debug("ts-ocpp:ws");
 
+/** OCPP-J 1.6 §4.1.4: the message id is at most 36 characters */
+const MAX_MESSAGE_ID_LENGTH = 36;
+const isValidMessageId = (id: unknown): id is string =>
+  typeof id === 'string' && id.length > 0 && id.length <= MAX_MESSAGE_ID_LENGTH;
+
+export type SendRequestOptions = {
+  /** OCPP message id. When omitted, a new UUID is generated */
+  messageId?: string,
+  /** how long to wait for the response of this call, in milliseconds */
+  requestTimeout?: number,
+};
+
 
 export default class Connection<ReqAction extends ActionName<'v1.6-json'>> {
-  private messageTriggers: Record<string, (m: OCPPJMessage) => void> = {};
+  /** response handlers of the requests that are waiting for a response, by message id */
+  private messageTriggers = new Map<string, (m: OCPPJMessage) => void>();
   constructor(
     public readonly socket: WebSocket,
     private readonly requestHandler: RequestHandler<ReqAction, ValidationError | undefined, 'v1.6-json'>,
@@ -27,22 +40,61 @@ export default class Connection<ReqAction extends ActionName<'v1.6-json'>> {
     private readonly requestTimeout?: number,
   ) { }
 
-  public sendRequest<T extends ActionName<'v1.6-json'>>(action: T, { action: _, ocppVersion: __, ...payload }: Request<T, 'v1.6-json'>): EitherAsync<OCPPRequestError, Response<T, 'v1.6-json'>> {
+  /**
+   * Sends a CALL and waits for its CALLRESULT / CALLERROR.
+   *
+   * - `options.messageId`: OCPP message id to use. When omitted, a new UUID is generated.
+   *   The same id may be reused to resend a request after it timed out
+   *   (OCPP-J 1.6 errata, section 3.1). An id that is still waiting for a response is rejected.
+   * - `options.requestTimeout`: how long to wait for the response of this call, in milliseconds.
+   *   When omitted, the connection-wide `requestTimeout` (default 30 seconds) is used.
+   *
+   * On timeout, the request fails with `OCPPRequestTimedOutError` and the id is no longer waited for,
+   * so a response that arrives later is ignored unless the same id is sent again.
+   */
+  public sendRequest<T extends ActionName<'v1.6-json'>>(
+    action: T,
+    { action: _, ocppVersion: __, ...payload }: Request<T, 'v1.6-json'>,
+    options: SendRequestOptions = {},
+  ): EitherAsync<OCPPRequestError, Response<T, 'v1.6-json'>> {
     return EitherAsync.fromPromise(async () => {
-      const id = uuid.v4();
-      const waitResponse: Promise<OCPPJMessage> = new Promise((resolve, reject) => {
-        const timeoutId = setTimeout(() => reject(new OCPPRequestTimedOutError(action)), this.requestTimeout ?? 30_000);
-        this.messageTriggers[id] = function (ocppMessage) {
-          resolve(ocppMessage);
-          clearTimeout(timeoutId);
-        };
-      });
+      const id = options.messageId ?? uuid.v4();
+      const timeout = options.requestTimeout ?? this.requestTimeout ?? 30_000;
+      if (!isValidMessageId(id)) {
+        return Left(new OCPPApplicationError(`message id must be a non-empty string of at most ${MAX_MESSAGE_ID_LENGTH} characters`));
+      }
+      if (!Number.isFinite(timeout) || timeout <= 0) {
+        return Left(new OCPPApplicationError(`request timeout must be a positive number of milliseconds: ${timeout}`));
+      }
       debug(`preparing to send request ${action} with id ${id}`);
+      if (this.messageTriggers.has(id)) {
+        return Left(new OCPPApplicationError(`a request with id ${id} is still waiting for a response`));
+      }
       const validateResult = validateMessageRequest(action, payload, this.respondedActions);
       if (validateResult.isLeft()) {
         debug(`request ${action} with id ${id} is invalid: ${validateResult.extract().toString()}`);
         return Left(new OCPPApplicationError(validateResult.extract().toString()))
       }
+
+      let timeoutId: ReturnType<typeof setTimeout> | undefined;
+      let trigger: ((m: OCPPJMessage) => void) | undefined;
+      const waitResponse: Promise<OCPPJMessage> = new Promise((resolve, reject) => {
+        trigger = resolve;
+        timeoutId = setTimeout(() => {
+          debug(`request ${action} with id ${id} timed out after ${timeout}ms`);
+          reject(new OCPPRequestTimedOutError(action));
+        }, timeout);
+      });
+      // the timeout can fire while the send is still in progress, before anyone awaits waitResponse.
+      // this keeps that rejection from becoming an unhandled rejection; it is still raised by `await waitResponse`
+      waitResponse.catch(() => { });
+      this.messageTriggers.set(id, trigger!);
+      // remove the id when the call ends (response, timeout or send failure),
+      // so a late response is ignored and the same id can be sent again
+      const cleanup = () => {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (this.messageTriggers.get(id) === trigger) this.messageTriggers.delete(id);
+      };
 
       const requestMessage = {
         id,
@@ -50,13 +102,16 @@ export default class Connection<ReqAction extends ActionName<'v1.6-json'>> {
         action,
         payload,
       } as const;
-      debug(`sending request %o`, requestMessage);
-      this.handlers?.onSendRequest(requestMessage);
-      await this.sendOCPPMessage(requestMessage);
-      const responseMessage = await waitResponse;
+      let responseMessage: OCPPJMessage;
+      try {
+        debug(`sending request %o`, requestMessage);
+        this.handlers?.onSendRequest(requestMessage);
+        await this.sendOCPPMessage(requestMessage);
+        responseMessage = await waitResponse;
+      } finally {
+        cleanup();
+      }
       debug(`received response %o`, responseMessage);
-      // cleanup function to avoid memory leak
-      delete this.messageTriggers[id];
 
       this.handlers?.onReceiveResponse(responseMessage);
       if (responseMessage.type === MessageType.CALL) return Left(
@@ -163,8 +218,14 @@ export default class Connection<ReqAction extends ActionName<'v1.6-json'>> {
           this.handlers?.onSendResponse(formattedResponse);
           return Just(formattedResponse);
         case MessageType.CALLERROR:
-        case MessageType.CALLRESULT:
-          this.messageTriggers[message.id](message);
+        case MessageType.CALLRESULT: {
+          const trigger = this.messageTriggers.get(message.id);
+          if (!trigger) {
+            debug(`received response with id ${message.id} that is not waited for, ignoring it`);
+            break;
+          }
+          trigger(message);
+        }
       }
       return Nothing;
     })

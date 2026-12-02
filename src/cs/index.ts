@@ -41,6 +41,10 @@ export type CSSendRequestArgs<T extends CentralSystemAction<V>, V extends OCPPVe
   chargePointId: string,
   payload: Omit<Request<T, V>, 'action' | 'ocppVersion'>,
   action: T,
+  /** OCPP message id. When omitted, a new UUID is generated. Can be reused to resend after a timeout */
+  messageId?: string,
+  /** how long to wait for the response of this request, in milliseconds. Defaults to `websocketRequestTimeout` */
+  requestTimeout?: number,
 } | {
   ocppVersion: 'v1.5-soap',
   chargePointUrl: string,
@@ -179,7 +183,8 @@ export default class CentralSystem {
           return connection
             .sendRequest(
               action,
-              request as Request<T, 'v1.6-json'>
+              request as Request<T, 'v1.6-json'>,
+              { messageId: args.messageId, requestTimeout: args.requestTimeout },
             ) as EitherAsync<OCPPRequestError, Response<T, V>>;
         }
         case 'v1.5-soap': {
