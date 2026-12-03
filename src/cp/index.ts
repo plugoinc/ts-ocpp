@@ -11,6 +11,10 @@ export type CPSendRequestArgs<T extends ChargePointAction<V>, V extends OCPPVers
   ocppVersion: 'v1.6-json',
   payload: Omit<Request<T, V>, 'action' | 'ocppVersion'>,
   action: T,
+  /** OCPP message id. When omitted, a new UUID is generated. Can be reused to resend after a timeout */
+  messageId?: string,
+  /** how long to wait for the response of this request, in milliseconds. Defaults to 30 seconds */
+  requestTimeout?: number,
 };
 // | {
 //   ocppVersion: 'v1.5-soap',
@@ -95,7 +99,10 @@ export default class ChargePoint {
         action: args.action,
         ocppVersion: args.ocppVersion
       } as Request<T, 'v1.6-json'>;
-      return await this.connection.sendRequest(args.action, request);
+      return await this.connection.sendRequest(args.action, request, {
+        messageId: args.messageId,
+        requestTimeout: args.requestTimeout,
+      });
     })
   }
 
