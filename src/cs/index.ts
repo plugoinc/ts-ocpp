@@ -169,9 +169,8 @@ export default class CentralSystem {
       cpDebug('sending request: %o', request);
       switch (args.ocppVersion) {
         case 'v1.6-json': {
-          // get the first available connection of this chargepoint
           cpDebug('getting connection from list of %d connections', this.connections[chargePointId]?.length);
-          const [connection] = this.connections[args.chargePointId] ?? [];
+          const connection = this.getLatestConnection(chargePointId);
           cpDebug("send request:connections:%s",  JSON.stringify(this.connections));
           cpDebug("send request:chargePointId:%s", JSON.stringify(chargePointId));
           cpDebug("send request:connection:%s", JSON.stringify(connection));
@@ -207,7 +206,7 @@ export default class CentralSystem {
       const cpDebug = debug.extend(chargePointId);
       if (!chargePointId) return Left(new OCPPRequestError('charge point id was not provided'));
 
-      const [connection] = this.connections[chargePointId] ?? [];
+      const connection = this.getLatestConnection(chargePointId);
       if (!connection) {
         cpDebug('no connection found, cannot send deferred response');
         return Left(new OCPPRequestError('there is no connection to this charge point'));
@@ -224,6 +223,16 @@ export default class CentralSystem {
       }
       return Right(undefined);
     });
+  }
+
+  /**
+   * the newest connection of this chargepoint. a chargepoint that reconnects stops using
+   * its previous socket, so requests and responses must go to the latest one.
+   * @internal
+   */
+  private getLatestConnection(chargePointId: string): Connection<ChargePointAction> | undefined {
+    const connections = this.connections[chargePointId] ?? [];
+    return connections[connections.length - 1];
   }
 
   /** @internal */
@@ -387,9 +396,20 @@ export default class CentralSystem {
     });
     socket.on('close', () => {
       cpDebug('websocket connection: closing conection');
-      const closedIndex = this.connections[chargePointId].findIndex(c => c === connection);
-      this.connections[chargePointId].splice(closedIndex, 1);
       clearInterval(pingInterval);
+      const connections = this.connections[chargePointId] ?? [];
+      const closedIndex = connections.findIndex(c => c === connection);
+      if (closedIndex === -1) {
+        cpDebug('websocket connection: closed connection is not in the connection list, nothing to remove');
+        return;
+      }
+      connections.splice(closedIndex, 1);
+      // another socket of this chargepoint is still open, so the chargepoint is still connected
+      if (connections.length > 0) {
+        cpDebug('websocket connection: %d connection(s) still open, not notifying disconnection', connections.length);
+        return;
+      }
+      delete this.connections[chargePointId];
       this.listeners.forEach((f) => f(chargePointId, 'disconnected'));
     });
   }
